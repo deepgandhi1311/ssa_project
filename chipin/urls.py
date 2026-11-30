@@ -1,6 +1,8 @@
 from django.urls import path
 from . import views
 
+app_name = 'chipin'
+
 urlpatterns = [
    path("", views.home, name="home"),
    path('create_group/', views.create_group, name='create_group'),
@@ -24,4 +26,6 @@ urlpatterns = [
    path('group/<int:group_id>/event/<int:event_id>/leave/', views.leave_event, name='leave_event'),
    path('group/<int:group_id>/event/<int:event_id>/delete/', views.delete_event, name='delete_event'),
    path('top-up/', views.top_up_balance, name='top_up_balance'),
+   path('group/<int:group_id>/event/<int:event_id>/transfer/', views.transfer_funds, name='transfer_funds'),
+   path('delete-account/', views.delete_account, name='delete_account'),
 ]

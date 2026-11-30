@@ -1,0 +1,62 @@
+{% extends 'chipin/base.html' %}
+{% block title %}Delete Account{% endblock %}
+
+{% block content %}
+    <h1>Delete Your Account</h1>
+
+    <div style="border: 1px solid #dc3545; padding: 15px; border-radius: 5px; margin-bottom: 15px;">
+        <p><strong>Warning: This action is permanent and cannot be undone.</strong></p>
+
+        {% if admin_groups %}
+            <div style="background-color: #fff3cd; border: 1px solid #ffeeba; padding: 10px; border-radius: 4px; margin-bottom: 10px;">
+                <p><strong>Group Administrator Notice:</strong> You are currently the administrator of the following group(s):</p>
+                <ul>
+                    {% for group in admin_groups %}
+                        <li><strong>{{ group.name }}</strong></li>
+                    {% endfor %}
+                </ul>
+                <p>Deleting your account will <strong>permanently delete these groups</strong> and their active events.</p>
+            </div>
+        {% endif %}
+
+        <ul>
+            <li>Your profile, nickname, and remaining balance (${{ request.user.profile.balance }}) will be erased.</li>
+            <li>All comments and join requests will be removed.</li>
+            <li><strong>Financial Records:</strong> Past fund transfer records will be archived for compliance and auditing purposes.</li>
+        </ul>
+    </div>
+
+    <form method="post" onsubmit="return confirmAccountDeletion();">
+        {% csrf_token %}
+        {{ form.as_p }}
+        <button type="submit" style="background-color: #dc3545; color: white; padding: 8px 16px; border: none; border-radius: 4px;">
+            Permanently Delete My Account
+        </button>
+    </form>
+
+    <p style="margin-top: 1rem;">
+        <a href="{% url 'chipin:home' %}">Cancel and return to Home</a>
+    </p>
+
+   {% if admin_groups %}
+        {{ admin_groups_names|json_script:"admin-groups-data" }}
+    {% endif %}
+
+    <script>
+        function confirmAccountDeletion() {
+            const dataEl = document.getElementById('admin-groups-data');
+            if (dataEl) {
+                const groups = JSON.parse(dataEl.textContent);
+                return confirm(
+                    "WARNING: You are the administrator of: " + groups.join(", ") + ".\n\n" +
+                    "Deleting your account will permanently delete your account AND these group(s). " +
+                    "Past transfer records will be archived.\n\nAre you sure you want to proceed?"
+                );
+            }
+            return confirm(
+                "Are you sure you want to permanently delete your account? " +
+                "Your personal data will be removed, and past transfer records will be archived."
+            );
+        }
+    </script>
+{% endblock %}

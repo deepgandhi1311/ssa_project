@@ -69,4 +69,37 @@
         <li>No groups available to join.</li>
         {% endfor %}
     </ul>
+    <h2>Transaction History</h2>
+    {% if transactions %}
+        <table>
+            <thead>
+                <tr>
+                    <th>Event Name</th>
+                    <th>Amount Transferred</th>
+                    <th>Timestamp</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for tx in transactions %}
+                    <tr>
+                        <td>{{ tx.event.name|default:tx.archived_event_name }}</td>
+                        <td>
+                            {% if tx.event and tx.event.group.admin == request.user %}
+                                +${{ tx.amount }} (Received)
+                            {% else %}
+                                -${{ tx.amount }} (Paid)
+                            {% endif %}
+                        </td>
+                        <td>{{ tx.timestamp }}</td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    {% else %}
+        <p>No transactions recorded yet.</p>
+    {% endif %}
+    <hr>
+    <p>
+        <a href="{% url 'chipin:delete_account' %}" style="color: red;">Delete Account &amp; Data</a>
+    </p>
 {% endblock %}

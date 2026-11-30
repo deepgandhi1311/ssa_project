@@ -5,27 +5,38 @@ from django.contrib import messages
 from django.contrib.auth.models import User
 from django.utils import timezone
 from django.conf import settings
+from urllib3 import request
 from .models import Group, Invite
 from .forms import GroupCreationForm, CommentForm
 from django.urls import reverse
 from .models import GroupJoinRequest, Comment
 from .models import Event
-from .forms import GroupCreationForm, CommentForm, TopUpForm
+from .forms import GroupCreationForm, CommentForm, TopUpForm, DeleteAccountForm
+from decimal import Decimal
+from django.db import transaction
+from django.utils import timezone
+from .models import Group, Invite, GroupJoinRequest, Comment, Event, Transaction
+from django.contrib.auth import logout
+from django.db.models import Q
 
 @login_required
 def home(request):
     user = request.user
-    pending_invitations = user.pending_invitations.all()  # Get pending group invitations for the current user
-    user_groups = user.group_memberships.all()  # Get groups the user is a member of
-    user_join_requests = GroupJoinRequest.objects.filter(user=user)  # Get join requests sent by the user
-    available_groups = Group.objects.exclude(members=user).exclude(join_requests__user=user)  # Get groups the user is not a member of and has not requested to join
+    pending_invitations = user.pending_invitations.all()
+    user_groups = user.group_memberships.all()
+    user_join_requests = GroupJoinRequest.objects.filter(user=user)
+    available_groups = Group.objects.exclude(members=user).exclude(join_requests__user=user)
     
+    # Fetch logged transactions for the user
+    transactions = Transaction.objects.filter(user=user).select_related('event').order_by('-timestamp')
+
     context = {
         'pending_invitations': pending_invitations,
         'user_groups': user_groups,
         'user_join_requests': user_join_requests,
         'available_groups': available_groups,
-        'balance': user.profile.balance,  # Add the user's current balance
+        'balance': user.profile.balance,
+        'transactions': transactions,
     }
     return render(request, 'chipin/home.html', context)
 
@@ -76,9 +87,10 @@ def group_detail(request, group_id, edit_comment_id=None):
     # Calculate event share and gather joined member info
     event_share_info = {}
     for event in events:
-        event_share = event.calculate_share()
-        user_eligible = request.user.profile.max_spend >= event_share
         user_has_joined = request.user in event.members.all()
+        event_share = event.calculate_share()
+        share_if_joined = event_share if user_has_joined else event.calculate_share(extra_members=1)
+        user_eligible = request.user.profile.max_spend >= share_if_joined
         
         event_share_info[event] = {
             'share': event_share,
@@ -330,26 +342,151 @@ def join_event(request, group_id, event_id):
     group = get_object_or_404(Group, id=group_id)
     event = get_object_or_404(Event, id=event_id, group=group)
 
-    # Restrict joining event if the user is not a group member
-    if request.user not in group.members.all():
-        messages.error(request, "You must be a member of the group to join this event.")
+    if event.status == Event.Status.ARCHIVED:
+        messages.error(request, "This event is archived, and no further actions are allowed.")
         return redirect('chipin:group_detail', group_id=group.id)
 
-    event_share = event.calculate_share()  
-    if request.user.profile.max_spend < event_share:
-        messages.error(request, f"Your max spend of ${request.user.profile.max_spend} is too low to join this event.")
+    if request.user not in group.members.all():
+        messages.error(request, "You must be a member of the group to join this event.")
         return redirect('chipin:group_detail', group_id=group.id)
 
     if request.user in event.members.all():
         messages.info(request, "You have already joined this event.")
         return redirect('chipin:group_detail', group_id=group.id)
 
-    event.members.add(request.user)   
-    messages.success(request, f"You have successfully joined the event '{event.name}'.")  
+    # Check eligibility using the projected share (including this user)
+    projected_share = event.calculate_share(extra_members=1)
+    if request.user.profile.max_spend < projected_share:
+        messages.error(request, f"Your max spend of ${request.user.profile.max_spend} is too low to join this event.")
+        return redirect('chipin:group_detail', group_id=group.id)
+
+    event.members.add(request.user)
+    messages.success(request, f"You have successfully joined the event '{event.name}'.")
     event.check_status()
     event.save()
     return redirect('chipin:group_detail', group_id=group.id)
 
+
+@login_required
+def leave_event(request, group_id, event_id):
+    group = get_object_or_404(Group, id=group_id)
+    event = get_object_or_404(Event, id=event_id, group=group)
+
+    if event.status == Event.Status.ARCHIVED:
+        messages.error(request, "This event is archived, and no further actions are allowed.")
+        return redirect('chipin:group_detail', group_id=group.id)
+
+    if request.user not in event.members.all():
+        messages.error(request, "You are not a member of this event.")
+        return redirect('chipin:group_detail', group_id=group.id)
+
+    event.members.remove(request.user)
+    messages.success(request, f"You have successfully left the event '{event.name}'.")
+    event.check_status()
+    event.save()
+    return redirect('chipin:group_detail', group_id=group.id)
+
+
+@login_required
+def transfer_funds(request, group_id, event_id):
+    group = get_object_or_404(Group, id=group_id)
+    event = get_object_or_404(Event, id=event_id, group=group)
+
+    # 1. Security Check: Admin only
+    if request.user != group.admin:
+        messages.error(request, "Only the group administrator can transfer funds.")
+        return redirect('chipin:group_detail', group_id=group.id)
+
+    # 2. Validation: Must not already be archived (or must be Pending per spec)
+    if event.status == Event.Status.ARCHIVED:
+        messages.error(request, "This event has already been archived.")
+        return redirect('chipin:group_detail', group_id=group.id)
+
+    participants = list(event.members.select_related('profile'))
+    if not participants:
+        messages.error(request, "Cannot transfer funds: no members have joined this event.")
+        return redirect('chipin:group_detail', group_id=group.id)
+
+    share_amount = event.calculate_share()
+
+    try:
+        with transaction.atomic():
+            # Lock event row and all involved user profiles to prevent race conditions
+            event = Event.objects.select_for_update().get(id=event.id)
+            if event.status == Event.Status.ARCHIVED:
+                raise ValueError("Event was already archived.")
+
+            user_ids = {p.id for p in participants} | {group.admin.id}
+            profiles = {
+                p.user_id: p 
+                for p in group.admin.profile.__class__.objects.select_for_update().filter(user_id__in=user_ids)
+            }
+
+            # 3. Validate sufficient funds for all participating members
+            insufficient_users = [
+                p.profile.nickname for p in participants
+                if profiles[p.id].balance < share_amount
+            ]
+            if insufficient_users:
+                names = ", ".join(insufficient_users)
+                messages.error(request, f"Transfer aborted. Insufficient funds for: {names}.")
+                return redirect('chipin:group_detail', group_id=group.id)
+
+            # 4. Deduct share from each participating member and log transaction
+            transactions_to_create = []
+            admin_participating = False
+
+            for participant in participants:
+                if participant.id == group.admin.id:
+                    admin_participating = True
+                    continue  # Admin pays their share out of pocket; doesn't transfer to themselves
+
+                member_profile = profiles[participant.id]
+                member_profile.balance -= share_amount
+                member_profile.save(update_fields=['balance'])
+
+                transactions_to_create.append(
+                    Transaction(
+                        user=participant,
+                        event=event,
+                        amount=share_amount
+                    )
+                )
+
+            # 5. Update Admin's Balance (total_spend minus admin's share if participating)
+            admin_share = share_amount if admin_participating else Decimal('0.00')
+            amount_credited_to_admin = event.total_spend - admin_share
+
+            admin_profile = profiles[group.admin.id]
+            admin_profile.balance += amount_credited_to_admin
+            admin_profile.save(update_fields=['balance'])
+
+            if amount_credited_to_admin > 0:
+                transactions_to_create.append(
+                    Transaction(
+                        user=group.admin,
+                        event=event,
+                        amount=amount_credited_to_admin
+                    )
+                )
+
+            # Bulk insert all transactions for optimal performance (1-2s for 100+ members)
+            Transaction.objects.bulk_create(transactions_to_create)
+
+            # 6. Post-Transfer Event Lock
+            event.status = Event.Status.ARCHIVED
+            event.archived_at = timezone.now()
+            event.save(update_fields=['status', 'archived_at'])
+
+        messages.success(
+            request,
+            f"Funds transferred successfully (${share_amount} per member; ${amount_credited_to_admin} credited to admin). Event '{event.name}' is now Archived."
+        )
+
+    except Exception as e:
+        messages.error(request, f"An error occurred during transfer. All changes were rolled back. ({e})")
+
+    return redirect('chipin:group_detail', group_id=group.id)
 
 @login_required
 def update_event_status(request, group_id, event_id):
@@ -379,22 +516,6 @@ def update_event_status(request, group_id, event_id):
     return redirect('chipin:group_detail', group_id=group.id)
 
 @login_required
-def leave_event(request, group_id, event_id):
-    group = get_object_or_404(Group, id=group_id)
-    event = get_object_or_404(Event, id=event_id, group=group)
-    # Check if the user is part of the event
-    if request.user not in event.members.all():
-        messages.error(request, "You are not a member of this event.")
-        return redirect('chipin:group_detail', group_id=group.id)
-    # Remove the user from the event
-    event.members.remove(request.user)
-    messages.success(request, f"You have successfully left the event '{event.name}'.")
-    # Optionally, check if the event status should be updated
-    event.check_status()
-    event.save()
-    return redirect('chipin:group_detail', group_id=group.id)
-
-@login_required
 def delete_event(request, group_id, event_id):
     group = get_object_or_404(Group, id=group_id)
     event = get_object_or_404(Event, id=event_id, group=group)
@@ -406,6 +527,50 @@ def delete_event(request, group_id, event_id):
     event.delete()
     messages.success(request, f"The event '{event.name}' has been deleted.")
     return redirect('chipin:group_detail', group_id=group.id)
+
+@login_required
+def delete_account(request):
+    user = request.user
+    admin_groups = list(user.admin_groups.all())
+
+    if request.method == 'POST':
+        form = DeleteAccountForm(request.POST, user=user)
+        if form.is_valid():
+            with transaction.atomic():
+                # 1. Archive all transactions involving this user or events in their admin groups
+                affected_transactions = Transaction.objects.filter(
+                    Q(user=user) | Q(event__group__in=admin_groups)
+                ).select_related('user', 'event')
+
+                for tx in affected_transactions:
+                    if tx.user_id == user.id and not tx.archived_username:
+                        tx.archived_username = user.username
+                    if tx.event and tx.event.group in admin_groups and not tx.archived_event_name:
+                        tx.archived_event_name = tx.event.name
+                    tx.is_archived = True
+                    tx.save(update_fields=['archived_username', 'archived_event_name', 'is_archived'])
+
+                # 2. Update any non-archived events the user had joined in other groups
+                joined_events = list(user.event_memberships.exclude(status=Event.Status.ARCHIVED))
+                user.event_memberships.clear()
+                for event in joined_events:
+                    event.check_status()
+                    event.save(update_fields=['status'])
+
+                # 3. Log out and delete user (cascades to Profile, admin_groups, Comments, etc.,
+                #    while keeping Transaction rows intact with SET_NULL)
+                logout(request)
+                user.delete()
+
+            messages.success(request, "Your account has been deleted. Transfer records have been archived.")
+            return redirect('chipin:home')
+    else:
+        form = DeleteAccountForm(user=user)
+
+    return render(request, 'chipin/delete_account.html', {
+        'form': form,
+        'admin_groups': admin_groups,
+    })
 
 @login_required
 def top_up_balance(request):

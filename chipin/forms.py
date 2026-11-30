@@ -44,3 +44,19 @@ class TopUpForm(forms.Form):
             'class': 'form-control'
         })
     )
+
+class DeleteAccountForm(forms.Form):
+    password = forms.CharField(
+        label="Confirm Password",
+        widget=forms.PasswordInput(attrs={'placeholder': 'Enter your password to confirm'})
+    )
+
+    def __init__(self, *args, **kwargs):
+        self.user = kwargs.pop('user', None)
+        super().__init__(*args, **kwargs)
+
+    def clean_password(self):
+        password = self.cleaned_data.get('password')
+        if self.user and not self.user.check_password(password):
+            raise forms.ValidationError("Incorrect password. Account deletion canceled.")
+        return password
